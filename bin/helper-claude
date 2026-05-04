@@ -129,7 +129,7 @@ EOF
 check_cli_installed() {
   if [[ ! -d "$CLI_DIR" ]]; then
     error "helper-claude not installed at ${CLI_DIR}"
-    echo "  Run: curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_ORG/helper-claude/main/install.sh | bash"
+    echo "  Run: curl -fsSL https://raw.githubusercontent.com/hungvu1706/helper-claude/main/install.sh | bash"
     exit 1
   fi
 }

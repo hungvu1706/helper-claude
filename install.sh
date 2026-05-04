@@ -3,10 +3,10 @@ set -euo pipefail
 
 # ─────────────────────────────────────────────────────────────────────────────
 # helper-claude installer
-# Usage: curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_ORG/helper-claude/main/install.sh | bash
+# Usage: curl -fsSL https://raw.githubusercontent.com/hungvu1706/helper-claude/main/install.sh | bash
 # ─────────────────────────────────────────────────────────────────────────────
 
-REPO="https://github.com/YOUR_GITHUB_ORG/helper-claude.git"
+REPO="https://github.com/hungvu1706/helper-claude.git"
 INSTALL_DIR="${HOME}/.helper-claude"
 BIN_NAME="helper-claude"
 

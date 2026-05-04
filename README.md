@@ -2,12 +2,12 @@
 
 Distribute team `.claude/` config to any repo. One command to sync agents, rules, and skills across all projects — with automatic stack detection.
 
-> **📁 Browse config →** [github.com/YOUR_GITHUB_ORG/helper-claude/config](https://github.com/YOUR_GITHUB_ORG/helper-claude/tree/main/config) — agents, rules, skills, stack configs
+> **📁 Browse config →** [github.com/hungvu1706/helper-claude/config](https://github.com/hungvu1706/helper-claude/tree/main/config) — agents, rules, skills, stack configs
 
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_ORG/helper-claude/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/hungvu1706/helper-claude/main/install.sh | bash
 ```
 
 This clones the repo to `~/.helper-claude/` and adds the CLI to your PATH.
