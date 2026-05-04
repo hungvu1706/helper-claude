@@ -1,0 +1,920 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ─────────────────────────────────────────────────────────────────────────────
+# helper-claude — Distribute team .claude/ config to any repo
+# ─────────────────────────────────────────────────────────────────────────────
+
+VERSION="1.2.0"
+CLI_DIR="${HOME}/.helper-claude"
+CONFIG_SRC="${CLI_DIR}/config"
+CLAUDE_DIR=".claude"
+META_FILE="${CLAUDE_DIR}/.helper-meta.json"
+
+# Stack config
+STACKS_DIR="${CONFIG_SRC}/stacks"
+AVAILABLE_STACKS=("nestjs" "nextjs" "react-native" "python-microservices" "express-angular")
+
+# Protected files inside .claude/ — never overwritten by update/init
+PROTECTED_FILES=(".env" "settings.local.json" ".helper-meta.json")
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m' # No Color
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+info()    { echo -e "${BLUE}ℹ${NC} $*"; }
+success() { echo -e "${GREEN}✓${NC} $*"; }
+warn()    { echo -e "${YELLOW}⚠${NC} $*"; }
+error()   { echo -e "${RED}✗${NC} $*" >&2; }
+
+is_protected() {
+  local file="$1"
+  for p in "${PROTECTED_FILES[@]}"; do
+    if [[ "$file" == "$p" || "$file" == *"/$p" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+detect_stack() {
+  local dir="${1:-.}"
+  local pkg="${dir}/package.json"
+
+  # Node.js stacks — detected from package.json at project root
+  if [[ -f "$pkg" ]]; then
+    if grep -q '"@nestjs/core"' "$pkg" 2>/dev/null; then
+      echo "nestjs"
+    elif grep -q '"react-native"' "$pkg" 2>/dev/null; then
+      echo "react-native"
+    elif grep -q '"next"' "$pkg" 2>/dev/null; then
+      echo "nextjs"
+    elif grep -q '"nunjucks"' "$pkg" 2>/dev/null && grep -q '"express"' "$pkg" 2>/dev/null; then
+      echo "express-angular"
+    else
+      echo ""
+    fi
+    return
+  fi
+
+  # Python stacks — detected from Python project markers
+  if [[ -f "${dir}/pytest.ini" ]] || \
+     [[ -f "${dir}/pyproject.toml" ]] || \
+     [[ -f "${dir}/setup.py" ]] || \
+     [[ -f "${dir}/requirements.txt" ]] || \
+     find "${dir}" -maxdepth 3 -name "manage.py" -path "*/microservice/*" 2>/dev/null | grep -q .; then
+    echo "python-microservices"
+    return
+  fi
+
+  echo ""
+}
+
+sync_stack() {
+  local target_dir="$1"
+  local stack="$2"
+  local count=0
+
+  if [[ -z "$stack" ]]; then
+    return
+  fi
+
+  local stack_dir="${STACKS_DIR}/${stack}"
+  if [[ ! -d "$stack_dir" ]]; then
+    warn "Stack '${stack}' not found in config/stacks/"
+    return
+  fi
+
+  # Copy stack-rules.md → .claude/rules/stack-rules.md
+  if [[ -f "${stack_dir}/stack-rules.md" ]]; then
+    mkdir -p "${target_dir}/${CLAUDE_DIR}/rules"
+    cp "${stack_dir}/stack-rules.md" "${target_dir}/${CLAUDE_DIR}/rules/stack-rules.md"
+    count=$((count + 1))
+  fi
+
+  # Copy stack-specific skills → .claude/skills/
+  if [[ -d "${stack_dir}/skills" ]]; then
+    while IFS= read -r -d '' src_file; do
+      local rel_path="${src_file#${stack_dir}/skills/}"
+      local dest_file="${target_dir}/${CLAUDE_DIR}/skills/${rel_path}"
+      mkdir -p "$(dirname "$dest_file")"
+      cp "$src_file" "$dest_file"
+      count=$((count + 1))
+    done < <(find "${stack_dir}/skills" -type f -print0)
+  fi
+
+  echo "$count"
+}
+
+write_meta() {
+  local dir="$1"
+  local stack="${2:-}"
+  cat > "${dir}/${META_FILE}" <<EOF
+{
+  "version": "${VERSION}",
+  "stack": "${stack}",
+  "lastSync": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "source": "helper-claude"
+}
+EOF
+}
+
+check_cli_installed() {
+  if [[ ! -d "$CLI_DIR" ]]; then
+    error "helper-claude not installed at ${CLI_DIR}"
+    echo "  Run: curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_ORG/helper-claude/main/install.sh | bash"
+    exit 1
+  fi
+}
+
+# MCP servers to register — "name|type|config" format
+# type=http  → config is URL:  claude mcp add --transport http <name> <url>
+# type=npx   → config is pkg:  claude mcp add <name> -- npx -y <pkg>
+MCP_SERVERS=(
+  "figma|http|https://mcp.figma.com/mcp"
+  "notion|http|https://mcp.notion.com/mcp"
+  "context7|npx|@upstash/context7-mcp"
+)
+
+sync_mcp_json() {
+  # Merge missing MCP entries into .mcp.json using node (already a project requirement)
+  [[ ! -f ".mcp.json" ]] && return
+  ! command -v node &>/dev/null && return
+
+  for entry in "${MCP_SERVERS[@]}"; do
+    local name="${entry%%|*}"
+    local rest="${entry#*|}"
+    local type="${rest%%|*}"
+    local config="${rest#*|}"
+
+    # Skip if already in .mcp.json
+    if grep -q "\"${name}\"" ".mcp.json" 2>/dev/null; then
+      continue
+    fi
+
+    # Add missing entry via node
+    if [[ "$type" == "http" ]]; then
+      node -e "
+        const fs = require('fs');
+        const d = JSON.parse(fs.readFileSync('.mcp.json', 'utf8'));
+        if (!d.mcpServers) d.mcpServers = {};
+        d.mcpServers['${name}'] = { type: 'http', url: '${config}' };
+        fs.writeFileSync('.mcp.json', JSON.stringify(d, null, 2) + '\n');
+      " 2>/dev/null && success "Added ${name} to .mcp.json"
+    elif [[ "$type" == "npx" ]]; then
+      node -e "
+        const fs = require('fs');
+        const d = JSON.parse(fs.readFileSync('.mcp.json', 'utf8'));
+        if (!d.mcpServers) d.mcpServers = {};
+        d.mcpServers['${name}'] = { command: 'npx', args: ['-y', '${config}'] };
+        fs.writeFileSync('.mcp.json', JSON.stringify(d, null, 2) + '\n');
+      " 2>/dev/null && success "Added ${name} to .mcp.json"
+    fi
+  done
+}
+
+setup_mcp_servers() {
+  if ! command -v claude &>/dev/null; then
+    warn "Claude Code CLI not found. Skipping MCP setup."
+    echo -e "  Install Claude Code, then run: ${BOLD}helper-claude mcp${NC}"
+    return
+  fi
+
+  echo ""
+  info "Setting up MCP servers..."
+
+  local added=0
+  local skipped=0
+
+  for entry in "${MCP_SERVERS[@]}"; do
+    local name="${entry%%|*}"
+    local rest="${entry#*|}"
+    local type="${rest%%|*}"
+    local config="${rest#*|}"
+
+    # Check if already registered in claude mcp list
+    if claude mcp list 2>/dev/null | grep -q "^${name}"; then
+      skipped=$((skipped + 1))
+      continue
+    fi
+
+    local ok=false
+    if [[ "$type" == "http" ]]; then
+      if claude mcp add --transport http "$name" "$config" 2>/dev/null; then
+        ok=true
+      fi
+    elif [[ "$type" == "npx" ]]; then
+      if claude mcp add "$name" -- npx -y "$config" 2>/dev/null; then
+        ok=true
+      fi
+    fi
+
+    if [[ "$ok" == true ]]; then
+      success "Added MCP: ${name} (${type})"
+      added=$((added + 1))
+    else
+      if [[ "$type" == "http" ]]; then
+        warn "Failed to add MCP: ${name}. Add manually: claude mcp add --transport http ${name} ${config}"
+      else
+        warn "Failed to add MCP: ${name}. Add manually: claude mcp add ${name} -- npx -y ${config}"
+      fi
+    fi
+  done
+
+  echo -e "  ${CYAN}${added}${NC} MCP servers added, ${CYAN}${skipped}${NC} already configured"
+
+  # Always sync .mcp.json to ensure all entries are present (even if already registered)
+  sync_mcp_json
+
+  if [[ $added -gt 0 ]]; then
+    echo ""
+    info "MCP servers added. To authenticate HTTP MCPs:"
+    echo -e "  1. Open Claude Code in this project"
+    echo -e "  2. Type ${BOLD}/mcp${NC} → select server → ${BOLD}Authenticate${NC} → Allow access"
+    echo -e "  (context7 connects automatically — no auth needed)"
+  fi
+}
+
+sync_config() {
+  local target_dir="$1"
+  local count=0
+  local skipped=0
+
+  # Walk config/ and copy to target, preserving directory structure
+  # Skip stacks/ directory — handled separately by sync_stack()
+  while IFS= read -r -d '' src_file; do
+    # Get relative path from config/
+    local rel_path="${src_file#${CONFIG_SRC}/}"
+
+    # Skip stack-specific files (handled by sync_stack)
+    if [[ "$rel_path" == stacks/* ]]; then
+      continue
+    fi
+    local dest_file="${target_dir}/${CLAUDE_DIR}/${rel_path}"
+    local dest_dir
+    dest_dir="$(dirname "$dest_file")"
+
+    # Skip protected files
+    if is_protected "$rel_path"; then
+      skipped=$((skipped + 1))
+      continue
+    fi
+
+    # Check if destination exists and is protected
+    local basename
+    basename="$(basename "$rel_path")"
+    if is_protected "$basename" && [[ -f "$dest_file" ]]; then
+      skipped=$((skipped + 1))
+      continue
+    fi
+
+    mkdir -p "$dest_dir"
+    cp "$src_file" "$dest_file"
+    count=$((count + 1))
+  done < <(find "$CONFIG_SRC" -type f -print0)
+
+  echo "${count}:${skipped}"
+}
+
+# ─── Commands ─────────────────────────────────────────────────────────────────
+
+cmd_init() {
+  check_cli_installed
+
+  # Parse --stack flag
+  local stack_override=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --stack=*) stack_override="${1#--stack=}"; shift ;;
+      --stack)   stack_override="${2:-}"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+
+  if [[ -d "$CLAUDE_DIR" ]]; then
+    warn ".claude/ already exists in this directory."
+    read -r -p "  Overwrite team config files? (protected files preserved) [y/N] " answer
+    if [[ ! "$answer" =~ ^[Yy]$ ]]; then
+      info "Aborted."
+      exit 0
+    fi
+  fi
+
+  # Detect or use overridden stack
+  local stack="${stack_override}"
+  if [[ -z "$stack" ]]; then
+    stack="$(detect_stack ".")"
+  fi
+
+  if [[ -n "$stack" ]]; then
+    info "Detected stack: ${BOLD}${stack}${NC}"
+  else
+    warn "No stack detected from package.json. Only shared config will be synced."
+    info "Use ${BOLD}--stack=<name>${NC} to specify (${AVAILABLE_STACKS[*]})"
+  fi
+
+  info "Initializing .claude/ with team config..."
+  mkdir -p "$CLAUDE_DIR"
+
+  # Sync shared config files
+  local result
+  result="$(sync_config ".")"
+  local count="${result%%:*}"
+  local skipped="${result##*:}"
+
+  # Sync stack-specific files
+  local stack_count=0
+  if [[ -n "$stack" ]]; then
+    stack_count="$(sync_stack "." "$stack")"
+    stack_count="${stack_count:-0}"
+  fi
+
+  # Copy .env.example if exists and .env doesn't
+  if [[ -f "${CLI_DIR}/.env.example" && ! -f "${CLAUDE_DIR}/.env" ]]; then
+    cp "${CLI_DIR}/.env.example" "${CLAUDE_DIR}/.env"
+    success "Created .claude/.env from template"
+  fi
+
+  # Copy .mcp.json.example to project root (Claude Code reads .mcp.json at project root, not inside .claude/)
+  if [[ -f "${CLI_DIR}/.mcp.json.example" && ! -f ".mcp.json" ]]; then
+    cp "${CLI_DIR}/.mcp.json.example" ".mcp.json"
+    success "Created .mcp.json (project root)"
+  fi
+
+  # Migrate: if old .claude/.mcp.json exists but root doesn't, move it
+  if [[ -f "${CLAUDE_DIR}/.mcp.json" && ! -f ".mcp.json" ]]; then
+    mv "${CLAUDE_DIR}/.mcp.json" ".mcp.json"
+    success "Migrated .claude/.mcp.json → .mcp.json (project root)"
+  elif [[ -f "${CLAUDE_DIR}/.mcp.json" && -f ".mcp.json" ]]; then
+    rm -f "${CLAUDE_DIR}/.mcp.json"
+  fi
+
+  # Write meta
+  write_meta "." "$stack"
+
+  echo ""
+  success "Initialized .claude/ with team config"
+  echo -e "  ${CYAN}${count}${NC} shared files synced, ${CYAN}${stack_count}${NC} stack files (${stack:-none}), ${CYAN}${skipped}${NC} protected skipped"
+  echo ""
+  echo -e "  ${BOLD}Structure:${NC}"
+  find "$CLAUDE_DIR" -type f | sort | sed 's/^/    /'
+  echo ""
+
+  # Setup MCP servers
+  setup_mcp_servers
+
+  info "Run ${BOLD}helper-claude doctor${NC} to verify setup."
+}
+
+cmd_update() {
+  check_cli_installed
+
+  if [[ ! -f "$META_FILE" ]]; then
+    error "Not a helper-claude project. Run ${BOLD}helper-claude init${NC} first."
+    exit 1
+  fi
+
+  # Parse --stack flag
+  local stack_override=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --stack=*) stack_override="${1#--stack=}"; shift ;;
+      --stack)   stack_override="${2:-}"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+
+  info "Pulling latest config..."
+  if git -C "$CLI_DIR" pull --ff-only 2>/dev/null; then
+    success "Config repo updated"
+  else
+    warn "Could not pull (offline or no changes). Using local config."
+  fi
+
+  # Determine stack: flag > meta > auto-detect
+  local stack="${stack_override}"
+  if [[ -z "$stack" ]]; then
+    stack="$(grep '"stack"' "$META_FILE" 2>/dev/null | sed 's/.*: *"\(.*\)".*/\1/' || echo "")"
+  fi
+  if [[ -z "$stack" ]]; then
+    stack="$(detect_stack ".")"
+  fi
+
+  if [[ -n "$stack" ]]; then
+    info "Stack: ${BOLD}${stack}${NC}"
+  fi
+
+  info "Syncing config/ → .claude/ ..."
+  local result
+  result="$(sync_config ".")"
+  local count="${result%%:*}"
+  local skipped="${result##*:}"
+
+  # Sync stack-specific files
+  local stack_count=0
+  if [[ -n "$stack" ]]; then
+    stack_count="$(sync_stack "." "$stack")"
+    stack_count="${stack_count:-0}"
+  fi
+
+  # Update meta
+  write_meta "." "$stack"
+
+  echo ""
+  success "Update complete"
+  echo -e "  ${CYAN}${count}${NC} shared files, ${CYAN}${stack_count}${NC} stack files (${stack:-none}), ${CYAN}${skipped}${NC} protected preserved"
+}
+
+cmd_doctor() {
+  check_cli_installed
+
+  local pass=0
+  local fail=0
+
+  echo -e "${BOLD}helper-claude doctor${NC}"
+  echo ""
+
+  # 1. CLI version vs remote
+  echo -n "  CLI installed at ${CLI_DIR}... "
+  if [[ -d "$CLI_DIR" ]]; then
+    echo -e "${GREEN}PASS${NC} (v${VERSION})"
+    pass=$((pass + 1))
+  else
+    echo -e "${RED}FAIL${NC}"
+    fail=$((fail + 1))
+  fi
+
+  # 2. .claude/ exists + has meta.json
+  echo -n "  .claude/ exists with meta... "
+  if [[ -f "$META_FILE" ]]; then
+    local last_sync
+    last_sync="$(grep '"lastSync"' "$META_FILE" 2>/dev/null | sed 's/.*: *"\(.*\)".*/\1/' || echo "unknown")"
+    echo -e "${GREEN}PASS${NC} (last sync: ${last_sync})"
+    pass=$((pass + 1))
+  elif [[ -d "$CLAUDE_DIR" ]]; then
+    echo -e "${YELLOW}WARN${NC} (.claude/ exists but no meta — run ${BOLD}helper-claude init${NC})"
+    fail=$((fail + 1))
+  else
+    echo -e "${RED}FAIL${NC} (no .claude/ found — run ${BOLD}helper-claude init${NC})"
+    fail=$((fail + 1))
+  fi
+
+  # 3. Validate structure
+  local dirs=("agents" "rules" "skills")
+  for dir in "${dirs[@]}"; do
+    echo -n "  .claude/${dir}/ exists... "
+    if [[ -d "${CLAUDE_DIR}/${dir}" ]]; then
+      local file_count
+      file_count="$(find "${CLAUDE_DIR}/${dir}" -type f | wc -l | tr -d ' ')"
+      echo -e "${GREEN}PASS${NC} (${file_count} files)"
+      pass=$((pass + 1))
+    else
+      echo -e "${RED}FAIL${NC}"
+      fail=$((fail + 1))
+    fi
+  done
+
+  # 4. Check Node.js >= 18
+  echo -n "  Node.js >= 18... "
+  if command -v node &>/dev/null; then
+    local node_ver
+    node_ver="$(node -v | sed 's/v//' | cut -d. -f1)"
+    if [[ "$node_ver" -ge 18 ]]; then
+      echo -e "${GREEN}PASS${NC} ($(node -v))"
+      pass=$((pass + 1))
+    else
+      echo -e "${RED}FAIL${NC} ($(node -v) — need >= 18)"
+      fail=$((fail + 1))
+    fi
+  else
+    echo -e "${RED}FAIL${NC} (not installed)"
+    fail=$((fail + 1))
+  fi
+
+  # 5. Check git
+  echo -n "  git installed... "
+  if command -v git &>/dev/null; then
+    echo -e "${GREEN}PASS${NC} ($(git --version | head -1))"
+    pass=$((pass + 1))
+  else
+    echo -e "${RED}FAIL${NC}"
+    fail=$((fail + 1))
+  fi
+
+  # 6. Check Claude Code CLI
+  echo -n "  Claude Code CLI... "
+  if command -v claude &>/dev/null; then
+    echo -e "${GREEN}PASS${NC}"
+    pass=$((pass + 1))
+  else
+    echo -e "${YELLOW}WARN${NC} (not found — install from https://claude.ai/code)"
+    fail=$((fail + 1))
+  fi
+
+  # 7. Stack detection
+  local stack
+  stack="$(grep '"stack"' "$META_FILE" 2>/dev/null | sed 's/.*: *"\(.*\)".*/\1/' || echo "")"
+  local detected
+  detected="$(detect_stack ".")"
+  echo -n "  Stack... "
+  if [[ -n "$stack" ]]; then
+    echo -e "${GREEN}${stack}${NC} (from meta)"
+    pass=$((pass + 1))
+  elif [[ -n "$detected" ]]; then
+    echo -e "${YELLOW}${detected}${NC} (auto-detected, not in meta — run ${BOLD}helper-claude update${NC})"
+    fail=$((fail + 1))
+  else
+    echo -e "${YELLOW}WARN${NC} (no stack detected)"
+    fail=$((fail + 1))
+  fi
+
+  # 8. stack-rules.md exists
+  echo -n "  .claude/rules/stack-rules.md... "
+  if [[ -f "${CLAUDE_DIR}/rules/stack-rules.md" ]]; then
+    echo -e "${GREEN}PASS${NC}"
+    pass=$((pass + 1))
+  elif [[ -n "$stack" || -n "$detected" ]]; then
+    echo -e "${RED}FAIL${NC} (missing — run ${BOLD}helper-claude update${NC})"
+    fail=$((fail + 1))
+  else
+    echo -e "${YELLOW}SKIP${NC} (no stack)"
+    pass=$((pass + 1))
+  fi
+
+  # 9. .mcp.json exists at project root with required MCPs
+  echo -n "  .mcp.json (project root)... "
+  if [[ -f ".mcp.json" ]]; then
+    local has_notion=false has_figma=false has_context7=false
+    grep -q '"notion"' ".mcp.json" 2>/dev/null && has_notion=true
+    grep -q '"figma"' ".mcp.json" 2>/dev/null && has_figma=true
+    grep -q '"context7"' ".mcp.json" 2>/dev/null && has_context7=true
+
+    local missing=()
+    [[ "$has_notion" == false ]] && missing+=("notion")
+    [[ "$has_figma" == false ]] && missing+=("figma")
+    [[ "$has_context7" == false ]] && missing+=("context7")
+
+    if [[ ${#missing[@]} -eq 0 ]]; then
+      echo -e "${GREEN}PASS${NC} (notion + figma + context7)"
+      pass=$((pass + 1))
+    else
+      local present=()
+      [[ "$has_notion" == true ]] && present+=("notion ✓")
+      [[ "$has_figma" == true ]] && present+=("figma ✓")
+      [[ "$has_context7" == true ]] && present+=("context7 ✓")
+      echo -e "${YELLOW}WARN${NC} (missing: ${missing[*]} — run ${BOLD}helper-claude mcp${NC})"
+      fail=$((fail + 1))
+    fi
+  else
+    echo -e "${YELLOW}WARN${NC} (missing — run ${BOLD}helper-claude init${NC} to create from template)"
+    fail=$((fail + 1))
+  fi
+
+  echo ""
+  if [[ $fail -eq 0 ]]; then
+    success "All checks passed (${pass}/${pass})"
+  else
+    warn "${pass} passed, ${fail} failed"
+  fi
+}
+
+cmd_list() {
+  check_cli_installed
+
+  local category="${1:-all}"
+
+  echo -e "${BOLD}helper-claude config${NC}"
+  echo ""
+
+  # Show stack info
+  local stack=""
+  if [[ -f "$META_FILE" ]]; then
+    stack="$(grep '"stack"' "$META_FILE" 2>/dev/null | sed 's/.*: *"\(.*\)".*/\1/' || echo "")"
+  fi
+  if [[ -n "$stack" ]]; then
+    echo -e "  ${BOLD}Stack:${NC} ${GREEN}${stack}${NC}"
+  else
+    local detected
+    detected="$(detect_stack ".")"
+    if [[ -n "$detected" ]]; then
+      echo -e "  ${BOLD}Stack:${NC} ${YELLOW}${detected}${NC} (auto-detected, run update to sync)"
+    else
+      echo -e "  ${BOLD}Stack:${NC} (none)"
+    fi
+  fi
+  echo -e "  ${BOLD}Available stacks:${NC} ${AVAILABLE_STACKS[*]}"
+  echo ""
+
+  list_category() {
+    local name="$1"
+    local config_dir="$2"
+    local claude_dir="$3"
+
+    echo -e "  ${BOLD}${name}:${NC}"
+    if [[ ! -d "$config_dir" ]]; then
+      echo "    (none)"
+      return
+    fi
+
+    while IFS= read -r file; do
+      local rel="${file#${config_dir}/}"
+      local basename
+      basename="$(basename "$rel" .md)"
+      basename="$(basename "$basename" .MD)"
+      # Check if it's a SKILL.md (skill dir structure)
+      if [[ "$basename" == "SKILL" ]]; then
+        basename="$(basename "$(dirname "$rel")")"
+      fi
+
+      local status=""
+      local dest="${claude_dir}/${rel}"
+      if [[ -f "$dest" ]]; then
+        status="${GREEN}active${NC}"
+      else
+        status="${YELLOW}available${NC}"
+      fi
+
+      echo -e "    ${basename}  [${status}]"
+    done < <(find "$config_dir" -type f \( -name "*.md" -o -name "*.MD" \) | sort)
+    echo ""
+  }
+
+  if [[ "$category" == "all" || "$category" == "agents" ]]; then
+    list_category "Agents" "${CONFIG_SRC}/agents" "${CLAUDE_DIR}/agents"
+  fi
+  if [[ "$category" == "all" || "$category" == "rules" ]]; then
+    list_category "Rules" "${CONFIG_SRC}/rules" "${CLAUDE_DIR}/rules"
+  fi
+  if [[ "$category" == "all" || "$category" == "skills" ]]; then
+    list_category "Skills (shared)" "${CONFIG_SRC}/skills" "${CLAUDE_DIR}/skills"
+    if [[ -n "$stack" ]]; then
+      list_category "Skills (${stack})" "${STACKS_DIR}/${stack}/skills" "${CLAUDE_DIR}/skills"
+    fi
+  fi
+  if [[ "$category" == "all" || "$category" == "stacks" ]]; then
+    echo -e "  ${BOLD}Stacks:${NC}"
+    for s in "${AVAILABLE_STACKS[@]}"; do
+      local marker=""
+      if [[ "$s" == "$stack" ]]; then
+        marker=" ${GREEN}← active${NC}"
+      fi
+      local skill_count=0
+      if [[ -d "${STACKS_DIR}/${s}/skills" ]]; then
+        skill_count="$(find "${STACKS_DIR}/${s}/skills" -name "SKILL.md" | wc -l | tr -d ' ')"
+      fi
+      echo -e "    ${s} (${skill_count} skills)${marker}"
+    done
+    echo ""
+  fi
+}
+
+cmd_reset() {
+  check_cli_installed
+
+  warn "This will remove .claude/ and re-initialize from team config."
+  read -r -p "  Continue? [y/N] " answer
+  if [[ ! "$answer" =~ ^[Yy]$ ]]; then
+    info "Aborted."
+    exit 0
+  fi
+
+  # Backup protected files inside .claude/
+  local backup_dir
+  backup_dir="$(mktemp -d)"
+  local backed_up=()
+
+  for file in "${PROTECTED_FILES[@]}"; do
+    if [[ -f "${CLAUDE_DIR}/${file}" ]]; then
+      mkdir -p "${backup_dir}/$(dirname "$file")"
+      cp "${CLAUDE_DIR}/${file}" "${backup_dir}/${file}"
+      backed_up+=("$file")
+    fi
+  done
+
+  # Backup .mcp.json at project root (not inside .claude/)
+  if [[ -f ".mcp.json" ]]; then
+    cp ".mcp.json" "${backup_dir}/.mcp.json"
+    backed_up+=(".mcp.json (root)")
+  fi
+
+  if [[ ${#backed_up[@]} -gt 0 ]]; then
+    info "Backed up protected files: ${backed_up[*]}"
+  fi
+
+  # Remove .claude/
+  rm -rf "$CLAUDE_DIR"
+  success "Removed .claude/"
+
+  # Re-init
+  cmd_init
+
+  # Restore backups (inside .claude/)
+  for file in "${PROTECTED_FILES[@]}"; do
+    if [[ -f "${backup_dir}/${file}" ]]; then
+      cp "${backup_dir}/${file}" "${CLAUDE_DIR}/${file}"
+      success "Restored ${file}"
+    fi
+  done
+
+  # Restore .mcp.json at project root
+  if [[ -f "${backup_dir}/.mcp.json" ]]; then
+    cp "${backup_dir}/.mcp.json" ".mcp.json"
+    success "Restored .mcp.json (root)"
+  fi
+
+  rm -rf "$backup_dir"
+  echo ""
+  success "Reset complete. Protected files preserved."
+}
+
+cmd_mcp() {
+  check_cli_installed
+  setup_mcp_servers
+}
+
+cmd_docs() {
+  check_cli_installed
+
+  local subcommand="${1:-init}"
+
+  case "$subcommand" in
+    init)
+      local docs_dir="docs"
+
+      # Check if docs/ already has content
+      if [[ -d "$docs_dir" ]]; then
+        local existing
+        existing="$(find "$docs_dir" -maxdepth 1 -name "*.md" | wc -l | tr -d ' ')"
+        if [[ "$existing" -gt 0 ]]; then
+          warn "docs/ already exists with ${existing} file(s)."
+          read -r -p "  Create stubs for missing files only? [Y/n] " answer
+          if [[ "$answer" =~ ^[Nn]$ ]]; then
+            info "Aborted."
+            exit 0
+          fi
+        fi
+      fi
+
+      mkdir -p "$docs_dir"
+
+      local templates_dir="${CLI_DIR}/config/docs-templates"
+      if [[ ! -d "$templates_dir" ]]; then
+        error "Doc templates not found at ${templates_dir}"
+        echo "  Run: helper-claude self-update"
+        exit 1
+      fi
+
+      local created=0
+      local skipped=0
+
+      while IFS= read -r -d '' tmpl; do
+        local filename
+        filename="$(basename "$tmpl")"
+        local dest="${docs_dir}/${filename}"
+
+        if [[ -f "$dest" ]]; then
+          skipped=$((skipped + 1))
+        else
+          cp "$tmpl" "$dest"
+          success "Created ${dest}"
+          created=$((created + 1))
+        fi
+      done < <(find "$templates_dir" -maxdepth 1 -name "*.md" -print0)
+
+      echo ""
+      success "docs/ initialized: ${created} stubs created, ${skipped} already exist"
+      echo ""
+      echo -e "  ${BOLD}Next step (AI-powered):${NC}"
+      echo -e "  Open Claude Code in this project and run: ${BOLD}/docs init${NC}"
+      echo -e "  This will analyze your codebase and fill in the docs automatically."
+      ;;
+
+    *)
+      error "Unknown subcommand: ${subcommand}"
+      echo "  Usage: helper-claude docs init"
+      exit 1
+      ;;
+  esac
+}
+
+cmd_self_update() {
+  check_cli_installed
+
+  info "Updating helper-claude..."
+  if git -C "$CLI_DIR" pull --ff-only; then
+    local new_version
+    new_version="$(grep '^VERSION=' "${CLI_DIR}/bin/helper-claude" | head -1 | cut -d'"' -f2)"
+    echo ""
+    success "Updated to v${new_version:-${VERSION}}"
+  else
+    error "Failed to update. Check your network or git config."
+    exit 1
+  fi
+}
+
+cmd_version() {
+  echo "helper-claude v${VERSION}"
+}
+
+cmd_help() {
+  cat <<EOF
+${BOLD}helper-claude${NC} v${VERSION} — Team .claude/ config manager
+
+${BOLD}USAGE${NC}
+  helper-claude <command> [options]
+
+${BOLD}COMMANDS${NC}
+  init [--stack=<name>]   Initialize .claude/ with team config (auto-detects stack)
+  update [--stack=<name>] Pull latest config and sync to .claude/
+  docs [init]             Create docs/ stub templates (then run /docs init in Claude Code)
+  doctor                  Check setup, environment, and stack
+  list [category]         List config (agents|rules|skills|stacks|all)
+  mcp                     Register MCP servers (Figma, Notion, Context7) with Claude Code
+  reset                   Remove .claude/ and re-initialize (preserves .env)
+  self-update             Update the CLI itself
+  version                 Show version
+  help                    Show this help
+
+${BOLD}STACK AUTO-DETECTION${NC}
+  Reads package.json to detect Node.js frameworks:
+    @nestjs/core   → nestjs            (NestJS backend)
+    next           → nextjs            (Next.js frontend)
+    react-native   → react-native      (React Native app)
+
+  Detects Python projects from root markers (no package.json):
+    pytest.ini / pyproject.toml / setup.py / requirements.txt
+                 → python-microservices (Django + Flask microservices)
+
+  Detects Express + Angular (from package.json):
+    express + nunjucks  → express-angular (Express SSR + Angular 2+)
+
+  Use --stack=<name> to override auto-detection.
+
+${BOLD}EXAMPLES${NC}
+  # Auto-detect stack from package.json
+  helper-claude init
+
+  # Force a specific stack
+  helper-claude init --stack=nextjs
+
+  # Get latest team config
+  helper-claude update
+
+  # Check everything is working
+  helper-claude doctor
+
+  # See available skills and stacks
+  helper-claude list
+
+  # Create docs/ stub templates, then /docs init in Claude Code to fill them
+  helper-claude docs init
+
+${BOLD}DOCS WORKFLOW${NC}
+  helper-claude docs init   → creates stub templates in docs/
+  /docs init                     → Claude Code analyzes codebase and fills docs
+  /docs update                   → update docs after each feature implementation
+  /docs summarize                → refresh codebase-summary.md only
+
+${BOLD}PROTECTED FILES${NC} (never overwritten)
+  .mcp.json                      (project root — MCP server config)
+  .claude/.env
+  .claude/settings.local.json
+  .claude/.helper-meta.json
+
+EOF
+}
+
+# ─── Main ─────────────────────────────────────────────────────────────────────
+
+main() {
+  local cmd="${1:-help}"
+  shift 2>/dev/null || true
+
+  case "$cmd" in
+    init)        cmd_init "$@" ;;
+    update)      cmd_update "$@" ;;
+    doctor)      cmd_doctor "$@" ;;
+    list)        cmd_list "$@" ;;
+    docs)        cmd_docs "$@" ;;
+    mcp)         cmd_mcp "$@" ;;
+    reset)       cmd_reset "$@" ;;
+    self-update) cmd_self_update "$@" ;;
+    version|-v|--version) cmd_version ;;
+    help|-h|--help)       cmd_help ;;
+    *)
+      error "Unknown command: ${cmd}"
+      echo ""
+      cmd_help
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
